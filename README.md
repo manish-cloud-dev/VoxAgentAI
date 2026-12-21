@@ -1,0 +1,2 @@
+# VoxAgentAI
+Note taking app
