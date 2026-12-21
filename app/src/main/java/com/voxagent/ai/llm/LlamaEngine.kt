@@ -3,6 +3,7 @@ package com.voxagent.ai.llm
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,11 +14,29 @@ data class ChatTurn(val role: String, val content: String)
 class LlamaEngine(private val context: Context) {
 
     companion object {
-        init {
-            System.loadLibrary("voxagent_jni")
+        private const val TAG = "LlamaEngine"
+
+        @Volatile
+        private var nativeLibLoaded = false
+
+        @Volatile
+        var nativeLoadError: String? = null
+            private set
+
+        @Synchronized
+        fun ensureNativeLoaded(): Boolean {
+            if (nativeLibLoaded) return true
+            return runCatching {
+                System.loadLibrary("voxagent_jni")
+                nativeLibLoaded = true
+                true
+            }.getOrElse { t ->
+                nativeLoadError = "${t::class.simpleName}: ${t.message}"
+                Log.e(TAG, "Failed to load voxagent_jni", t)
+                false
+            }
         }
 
-        // GBNF grammar guaranteeing strict JSON tool schema output
         const val TOOL_CALL_GBNF = """
 root   ::= "{" ws "\"thought\"" ws ":" ws string "," ws "\"action\"" ws ":" ws action "," ws "\"params\"" ws ":" ws object "," ws "\"spoken_reply\"" ws ":" ws string ws "}"
 action ::= "\"CREATE_NOTE\"" | "\"ADD_ITEM\"" | "\"APPEND_TEXT\"" | "\"UPDATE_ITEM\"" | "\"DELETE_ITEM\"" | "\"CHECK_ITEM\"" | "\"SEARCH_NOTES\"" | "\"SET_ALARM\"" | "\"SWITCH_MODEL\"" | "\"UNDO\"" | "\"NONE\""
@@ -32,15 +51,23 @@ ws     ::= [ \t\n\r]*
 
     private val engineMutex = Mutex()
     private var activePfd: ParcelFileDescriptor? = null
+    private var backendInitialized = false
+
     @Volatile var isModelLoaded: Boolean = false
         private set
 
-    init {
-        nativeInitBackend()
+    private fun ensureBackendReady(): Boolean {
+        if (!ensureNativeLoaded()) return false
+        if (!backendInitialized) {
+            nativeInitBackend()
+            backendInitialized = true
+        }
+        return true
     }
 
     suspend fun loadModelFromUri(uri: Uri, nCtx: Int): Boolean = withContext(Dispatchers.IO) {
         engineMutex.withLock {
+            if (!ensureBackendReady()) return@withLock false
             unloadInternal()
             val pfd = runCatching {
                 context.contentResolver.openFileDescriptor(uri, "r")
@@ -61,7 +88,9 @@ ws     ::= [ \t\n\r]*
 
     suspend fun unloadModel() = withContext(Dispatchers.IO) {
         engineMutex.withLock {
-            unloadInternal()
+            if (backendInitialized) {
+                unloadInternal()
+            }
         }
     }
 
@@ -74,7 +103,9 @@ ws     ::= [ \t\n\r]*
 
     suspend fun resetMemory() = withContext(Dispatchers.IO) {
         engineMutex.withLock {
-            nativeResetKvCache()
+            if (backendInitialized) {
+                nativeResetKvCache()
+            }
         }
     }
 
@@ -86,8 +117,9 @@ ws     ::= [ \t\n\r]*
         maxTokens: Int
     ): String = withContext(Dispatchers.IO) {
         engineMutex.withLock {
-            if (!isModelLoaded) {
-                return@withLock """{"thought":"no model","action":"NONE","params":{},"spoken_reply":"Please load a GGUF model in Agent Studio first."}"""
+            if (!ensureBackendReady() || !isModelLoaded) {
+                val err = nativeLoadError ?: "Please load a GGUF model in Agent Studio first."
+                return@withLock """{"thought":"not ready","action":"NONE","params":{},"spoken_reply":"$err"}"""
             }
             val roles = turns.map { it.role }.toTypedArray()
             val contents = turns.map { it.content }.toTypedArray()
