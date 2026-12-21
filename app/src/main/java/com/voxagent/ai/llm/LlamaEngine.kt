@@ -1,8 +1,5 @@
 package com.voxagent.ai.llm
 
-import android.content.Context
-import android.net.Uri
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -11,7 +8,7 @@ import kotlinx.coroutines.withContext
 
 data class ChatTurn(val role: String, val content: String)
 
-class LlamaEngine(private val context: Context) {
+class LlamaEngine {
 
     companion object {
         private const val TAG = "LlamaEngine"
@@ -50,7 +47,6 @@ ws     ::= [ \t\n\r]*
     }
 
     private val engineMutex = Mutex()
-    private var activePfd: ParcelFileDescriptor? = null
     private var backendInitialized = false
 
     @Volatile var isModelLoaded: Boolean = false
@@ -65,23 +61,13 @@ ws     ::= [ \t\n\r]*
         return true
     }
 
-    suspend fun loadModelFromUri(uri: Uri, nCtx: Int): Boolean = withContext(Dispatchers.IO) {
+    suspend fun loadModelFromPath(filePath: String, nCtx: Int): Boolean = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             if (!ensureBackendReady()) return@withLock false
-            unloadInternal()
-            val pfd = runCatching {
-                context.contentResolver.openFileDescriptor(uri, "r")
-            }.getOrNull() ?: return@withLock false
-
-            val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
-            val success = nativeLoadModelFd(pfd.fd, nCtx, threads)
-            if (success) {
-                activePfd = pfd
-                isModelLoaded = true
-            } else {
-                pfd.close()
-                isModelLoaded = false
-            }
+            nativeUnloadModel()
+            val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 4)
+            val success = nativeLoadModelPath(filePath, nCtx, threads)
+            isModelLoaded = success
             success
         }
     }
@@ -89,16 +75,10 @@ ws     ::= [ \t\n\r]*
     suspend fun unloadModel() = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             if (backendInitialized) {
-                unloadInternal()
+                nativeUnloadModel()
             }
+            isModelLoaded = false
         }
-    }
-
-    private fun unloadInternal() {
-        nativeUnloadModel()
-        runCatching { activePfd?.close() }
-        activePfd = null
-        isModelLoaded = false
     }
 
     suspend fun resetMemory() = withContext(Dispatchers.IO) {
@@ -130,7 +110,7 @@ ws     ::= [ \t\n\r]*
     }
 
     private external fun nativeInitBackend()
-    private external fun nativeLoadModelFd(fd: Int, nCtx: Int, nThreads: Int): Boolean
+    private external fun nativeLoadModelPath(modelPath: String, nCtx: Int, nThreads: Int): Boolean
     private external fun nativeUnloadModel()
     private external fun nativeResetKvCache()
     private external fun nativeApplyChatTemplate(roles: Array<String>, contents: Array<String>): String
@@ -142,3 +122,4 @@ ws     ::= [ \t\n\r]*
         maxTokens: Int
     ): String
 }
+
