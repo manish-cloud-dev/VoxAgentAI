@@ -64,7 +64,7 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeLoadModelFd(
     std::snprintf(path_buf, sizeof(path_buf), "/proc/self/fd/%d", fd);
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.load_mode = LLAMA_LOAD_MODE_STDIO;
+    mparams.load_mode = LLAMA_LOAD_MODE_AUTO;
 
     g_state.model = llama_model_load_from_file(path_buf, mparams);
     if (!g_state.model) {
