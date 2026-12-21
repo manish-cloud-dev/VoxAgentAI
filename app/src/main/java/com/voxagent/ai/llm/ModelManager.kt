@@ -11,6 +11,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.FileOutputStream
 
 sealed interface ModelLoadState {
     data object Unloaded : ModelLoadState
@@ -27,6 +29,7 @@ class ModelManager(
     companion object {
         private const val THREE_GB_BYTES = 3L * 1024L * 1024L * 1024L
         private const val IDLE_UNLOAD_MS = 3 * 60 * 1000L
+        private const val MIN_RAM_FLOOR_BYTES = 450L * 1024L * 1024L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -35,7 +38,7 @@ class ModelManager(
     private val _loadState = MutableStateFlow<ModelLoadState>(ModelLoadState.Unloaded)
     val loadState: StateFlow<ModelLoadState> = _loadState.asStateFlow()
 
-    suspend fun registerAndLoadGguf(uri: Uri): Result<AgentProfileEntity> {
+    suspend fun registerAndLoadGguf(uri: Uri): Result<AgentProfileEntity> = withContext(Dispatchers.IO) {
         runCatching {
             context.contentResolver.takePersistableUriPermission(
                 uri,
@@ -44,27 +47,56 @@ class ModelManager(
         }
 
         val (displayName, sizeBytes) = queryFileMeta(uri)
-        val existing = profileDao.getAllProfilesOnce().find { it.modelUri == uri.toString() }
+        _loadState.value = ModelLoadState.Loading("Importing $displayName...")
+
+        val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
+        val localFile = File(modelsDir, displayName)
+
+        if (!localFile.exists() || (sizeBytes > 0L && localFile.length() != sizeBytes)) {
+            val copied = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(localFile).use { output ->
+                        input.copyTo(output, bufferSize = 256 * 1024)
+                    }
+                }
+                localFile.exists() && localFile.length() > 0L
+            }.getOrDefault(false)
+
+            if (!copied) {
+                val msg = "Failed to copy GGUF from storage ($displayName)"
+                _loadState.value = ModelLoadState.Error(msg)
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+        }
+
+        val existing = profileDao.getAllProfilesOnce().find { it.modelUri == localFile.absolutePath }
         val profile = existing ?: AgentProfileEntity(
-            modelUri = uri.toString(),
+            modelUri = localFile.absolutePath,
             displayName = displayName,
-            fileSizeBytes = sizeBytes,
+            fileSizeBytes = localFile.length(),
             isActive = true
         )
         profileDao.upsertProfile(profile)
-        return activateProfile(profile)
+        activateProfile(profile)
     }
 
     suspend fun activateProfile(profile: AgentProfileEntity): Result<AgentProfileEntity> {
         _loadState.value = ModelLoadState.Loading(profile.displayName)
 
-        if (!hasEnoughRam(profile.fileSizeBytes)) {
-            val msg = "Insufficient free RAM for ${profile.displayName} (${profile.fileSizeBytes / (1024 * 1024)} MB)."
+        if (!hasEnoughRam()) {
+            val msg = "Low RAM (< 450 MB free) for ${profile.displayName}"
             _loadState.value = ModelLoadState.Error(msg)
             return Result.failure(IllegalStateException(msg))
         }
 
-        val ok = engine.loadModelFromUri(Uri.parse(profile.modelUri), profile.contextLength)
+        val file = File(profile.modelUri)
+        if (!file.exists()) {
+            val msg = "Model file missing: ${file.name}"
+            _loadState.value = ModelLoadState.Error(msg)
+            return Result.failure(IllegalStateException(msg))
+        }
+
+        val ok = engine.loadModelFromPath(file.absolutePath, profile.contextLength)
         return if (ok) {
             profileDao.setActiveProfile(profile.modelUri)
             val updated = profile.copy(isActive = true)
@@ -72,7 +104,8 @@ class ModelManager(
             scheduleIdleUnloadIfLarge(updated)
             Result.success(updated)
         } else {
-            val msg = "Failed to memory-map GGUF: ${profile.displayName}"
+            val errDetail = LlamaEngine.nativeLoadError ?: "llama_model_load_from_file returned false"
+            val msg = "Load failed (${profile.displayName}): $errDetail"
             _loadState.value = ModelLoadState.Error(msg)
             Result.failure(RuntimeException(msg))
         }
@@ -111,12 +144,11 @@ class ModelManager(
         }
     }
 
-    private fun hasEnoughRam(modelBytes: Long): Boolean {
+    private fun hasEnoughRam(): Boolean {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
-        val requiredHeadroom = (modelBytes * 1.15).toLong() + (512L * 1024L * 1024L)
-        return !memInfo.lowMemory && memInfo.availMem >= requiredHeadroom
+        return !memInfo.lowMemory && memInfo.availMem >= MIN_RAM_FLOOR_BYTES
     }
 
     private fun queryFileMeta(uri: Uri): Pair<String, Long> {
