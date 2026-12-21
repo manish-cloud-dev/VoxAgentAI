@@ -31,7 +31,7 @@ data class NoteWithItems(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = VoxDatabase.getInstance(application)
-    private val llamaEngine = LlamaEngine(application)
+    private val llamaEngine = LlamaEngine()
     val modelManager = ModelManager(application, llamaEngine, db.agentProfileDao())
     val speechManager = SpeechManager(application)
     private val agentExecutor = AgentExecutor(application, db, llamaEngine, modelManager)
