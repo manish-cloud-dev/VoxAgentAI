@@ -103,11 +103,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speechManager.startListening { finalStt ->
             viewModelScope.launch {
                 val snapshot = buildLiveScreenSnapshot()
+                
                 val reply = agentExecutor.handleVoiceUtterance(
                     sttText = finalStt,
                     screenSnapshot = snapshot,
-                    onStopRequested = { speechManager.stopSpeaking() }
+                    onStopRequested = { speechManager.stopSpeaking() },
+                    onTabHint = { tabName ->
+                    runCatching { selectTab(ActiveTab.valueOf(tabName)) }
+                    }
                 )
+
                 if (reply.isNotBlank()) {
                     _lastAgentReply.value = reply
                     speechManager.speak(reply)
