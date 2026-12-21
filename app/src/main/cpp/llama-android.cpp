@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include <atomic>
 #include <mutex>
 #include <cstring>
 #include <cstdio>
+#include <malloc.h>
+#include <sys/stat.h>
 #include "llama.h"
 
 #define TAG "VoxAgentJNI"
@@ -19,6 +22,21 @@ struct LlamaEngineState {
 };
 
 static LlamaEngineState g_state;
+static std::atomic<bool> g_backend_ready{false};
+
+static void purge_native_heap() {
+#if defined(__ANDROID__)
+    mallopt(M_PURGE, 0);
+#endif
+}
+
+static void ensure_backend_initialized() {
+    bool expected = false;
+    if (g_backend_ready.compare_exchange_strong(expected, true)) {
+        llama_backend_init();
+        LOGI("llama_backend_init completed");
+    }
+}
 
 static void free_engine_locked() {
     if (g_state.ctx) {
@@ -29,6 +47,7 @@ static void free_engine_locked() {
         llama_model_free(g_state.model);
         g_state.model = nullptr;
     }
+    purge_native_heap();
 }
 
 static void batch_set_tokens(
@@ -51,42 +70,57 @@ extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_voxagent_ai_llm_LlamaEngine_nativeInitBackend(JNIEnv*, jobject) {
-    llama_backend_init();
+    ensure_backend_initialized();
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_voxagent_ai_llm_LlamaEngine_nativeLoadModelFd(
-        JNIEnv*, jobject, jint fd, jint nCtx, jint nThreads) {
+Java_com_voxagent_ai_llm_LlamaEngine_nativeLoadModelPath(
+        JNIEnv* env, jobject, jstring jModelPath, jint nCtx, jint nThreads) {
     std::lock_guard<std::mutex> lock(g_state.mtx);
+    ensure_backend_initialized();
     free_engine_locked();
 
-    char path_buf[64];
-    std::snprintf(path_buf, sizeof(path_buf), "/proc/self/fd/%d", fd);
+    if (!jModelPath) return JNI_FALSE;
+    const char* rawPath = env->GetStringUTFChars(jModelPath, nullptr);
+    std::string path(rawPath ? rawPath : "");
+    if (rawPath) env->ReleaseStringUTFChars(jModelPath, rawPath);
 
-    llama_model_params mparams = llama_model_default_params();
-    mparams.load_mode = LLAMA_LOAD_MODE_AUTO;
-
-    g_state.model = llama_model_load_from_file(path_buf, mparams);
-    if (!g_state.model) {
-        LOGE("Failed to load GGUF model from %s", path_buf);
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || st.st_size <= 0) {
+        LOGE("Cannot access GGUF file: %s", path.c_str());
         return JNI_FALSE;
     }
 
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+
+    g_model_load:
+    g_state.model = llama_model_load_from_file(path.c_str(), mparams);
+    if (!g_state.model) {
+        LOGE("llama_model_load_from_file failed for: %s", path.c_str());
+        return JNI_FALSE;
+    }
+
+    int safeThreads = std::clamp(static_cast<int>(nThreads), 1, 4);
+    int safeCtx = std::max(512, static_cast<int>(nCtx));
+
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(nCtx);
-    cparams.n_batch = 512;
-    cparams.n_threads = nThreads;
-    cparams.n_threads_batch = nThreads;
+    cparams.n_ctx = static_cast<uint32_t>(safeCtx);
+    cparams.n_batch = 256;
+    cparams.n_ubatch = 256;
+    cparams.n_threads = safeThreads;
+    cparams.n_threads_batch = safeThreads;
 
     g_state.ctx = llama_init_from_model(g_state.model, cparams);
     if (!g_state.ctx) {
         LOGE("Failed to create llama_context");
         llama_model_free(g_state.model);
         g_state.model = nullptr;
+        purge_native_heap();
         return JNI_FALSE;
     }
 
-    LOGI("Loaded GGUF successfully (n_ctx=%d, threads=%d)", nCtx, nThreads);
+    LOGI("Loaded GGUF successfully (n_ctx=%d, threads=%d)", safeCtx, safeThreads);
     return JNI_TRUE;
 }
 
@@ -94,7 +128,7 @@ JNIEXPORT void JNICALL
 Java_com_voxagent_ai_llm_LlamaEngine_nativeUnloadModel(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_state.mtx);
     free_engine_locked();
-    LOGI("Unloaded GGUF model and freed KV cache");
+    LOGI("Unloaded GGUF model and purged heap");
 }
 
 JNIEXPORT void JNICALL
@@ -174,10 +208,7 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeGenerate(
     }
 
     llama_batch_ext* batch = llama_batch_ext_init(g_state.ctx);
-    if (!batch) {
-        LOGE("Failed to init llama_batch_ext");
-        return env->NewStringUTF("");
-    }
+    if (!batch) return env->NewStringUTF("");
 
     llama_pos cur_pos = 0;
     const int32_t n_batch = static_cast<int32_t>(llama_n_batch(g_state.ctx));
@@ -186,7 +217,6 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeGenerate(
         batch_set_tokens(batch, tokens.data() + offset, chunk, cur_pos);
         cur_pos += chunk;
         if (llama_process(g_state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
-            LOGE("llama_process failed on prompt");
             llama_batch_ext_free(batch);
             return env->NewStringUTF("");
         }
@@ -226,3 +256,4 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeGenerate(
 }
 
 } // extern "C"
+
