@@ -4,15 +4,14 @@ project(voxagent_llama CXX C)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Point to cloned llama.cpp directory inside app/src/main/cpp/llama.cpp
 set(LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp")
 
 if(NOT EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "llama.cpp not found at ${LLAMA_CPP_DIR}. Run: git clone https://github.com app/src/main/cpp/llama.cpp")
+    message(FATAL_ERROR "llama.cpp not found at ${LLAMA_CPP_DIR}")
 endif()
 
-
-# Enforce baseline arm64-v8a with mandatory NEON SIMD
+# Statically link ggml backends into JNI library (critical for Android)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 if(${ANDROID_ABI} STREQUAL "arm64-v8a")
