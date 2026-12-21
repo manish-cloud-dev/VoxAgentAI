@@ -34,12 +34,15 @@ class LlamaEngine {
             }
         }
 
-        const val TOOL_CALL_GBNF = """
+        
+
+const val TOOL_CALL_GBNF = """
 root   ::= "{" ws "\"thought\"" ws ":" ws string "," ws "\"action\"" ws ":" ws action "," ws "\"params\"" ws ":" ws object "," ws "\"spoken_reply\"" ws ":" ws string ws "}"
 action ::= "\"CREATE_NOTE\"" | "\"ADD_ITEM\"" | "\"APPEND_TEXT\"" | "\"UPDATE_ITEM\"" | "\"DELETE_ITEM\"" | "\"CHECK_ITEM\"" | "\"SEARCH_NOTES\"" | "\"SET_ALARM\"" | "\"SWITCH_MODEL\"" | "\"UNDO\"" | "\"NONE\""
 object ::= "{" ws ( pair ( "," ws pair )* )? ws "}"
+array  ::= "[" ws ( value ( "," ws value )* )? ws "]"
 pair   ::= string ws ":" ws value
-value  ::= string | number | "true" | "false" | "null"
+value  ::= string | number | object | array | "true" | "false" | "null"
 string ::= "\"" ( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""
 number ::= "-"? ( [0-9] | [1-9] [0-9]* ) ( "." [0-9]+ )?
 ws     ::= [ \t\n\r]*
