@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -30,6 +31,22 @@ static void free_engine_locked() {
     }
 }
 
+static void batch_set_tokens(
+        llama_batch_ext* batch,
+        const llama_token* tokens,
+        int32_t n_tokens,
+        llama_pos pos_0) {
+    llama_batch_ext_clear(batch);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        const llama_pos pos = pos_0 + i;
+        llama_batch_ext_set_pos(batch, idx, &pos);
+    }
+    if (n_tokens > 0) {
+        llama_batch_ext_set_output_logits(batch, n_tokens - 1, true);
+    }
+}
+
 extern "C" {
 
 JNIEXPORT void JNICALL
@@ -47,8 +64,7 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeLoadModelFd(
     std::snprintf(path_buf, sizeof(path_buf), "/proc/self/fd/%d", fd);
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = true;
-    mparams.use_mlock = false;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 
     g_state.model = llama_model_load_from_file(path_buf, mparams);
     if (!g_state.model) {
@@ -157,10 +173,23 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeGenerate(
         tokens.erase(tokens.begin(), tokens.begin() + (tokens.size() - (n_ctx - 64)));
     }
 
-    llama_batch batch = llama_batch_get_one(tokens.data(), tokens.size());
-    if (llama_decode(g_state.ctx, batch) != 0) {
-        LOGE("llama_decode failed on prompt");
+    llama_batch_ext* batch = llama_batch_ext_init(g_state.ctx);
+    if (!batch) {
+        LOGE("Failed to init llama_batch_ext");
         return env->NewStringUTF("");
+    }
+
+    llama_pos cur_pos = 0;
+    const int32_t n_batch = static_cast<int32_t>(llama_n_batch(g_state.ctx));
+    for (size_t offset = 0; offset < tokens.size(); offset += n_batch) {
+        const int32_t chunk = static_cast<int32_t>(std::min<size_t>(n_batch, tokens.size() - offset));
+        batch_set_tokens(batch, tokens.data() + offset, chunk, cur_pos);
+        cur_pos += chunk;
+        if (llama_process(g_state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            LOGE("llama_process failed on prompt");
+            llama_batch_ext_free(batch);
+            return env->NewStringUTF("");
+        }
     }
 
     auto sparams = llama_sampler_chain_default_params();
@@ -174,22 +203,24 @@ Java_com_voxagent_ai_llm_LlamaEngine_nativeGenerate(
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     std::string output;
-    llama_token new_token;
     int generated = 0;
 
-    while (generated < maxTokens && (tokens.size() + generated) < n_ctx) {
-        new_token = llama_sampler_sample(smpl, g_state.ctx, -1);
+    while (generated < maxTokens && cur_pos < static_cast<llama_pos>(n_ctx)) {
+        llama_token new_token = llama_sampler_sample(smpl, g_state.ctx, -1);
         if (llama_vocab_is_eog(vocab, new_token)) break;
 
         char piece[256];
         int n = llama_token_to_piece(vocab, new_token, piece, sizeof(piece), 0, true);
         if (n > 0) output.append(piece, n);
 
-        llama_batch next_batch = llama_batch_get_one(&new_token, 1);
-        if (llama_decode(g_state.ctx, next_batch) != 0) break;
+        batch_set_tokens(batch, &new_token, 1, cur_pos);
+        cur_pos += 1;
+
+        if (llama_process(g_state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) break;
         generated++;
     }
 
+    llama_batch_ext_free(batch);
     llama_sampler_free(smpl);
     return env->NewStringUTF(output.c_str());
 }
