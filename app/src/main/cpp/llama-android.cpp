@@ -1,0 +1,197 @@
+#include <jni.h>
+#include <android/log.h>
+#include <string>
+#include <vector>
+#include <mutex>
+#include <cstring>
+#include <cstdio>
+#include "llama.h"
+
+#define TAG "VoxAgentJNI"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+struct LlamaEngineState {
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    std::mutex mtx;
+};
+
+static LlamaEngineState g_state;
+
+static void free_engine_locked() {
+    if (g_state.ctx) {
+        llama_free(g_state.ctx);
+        g_state.ctx = nullptr;
+    }
+    if (g_state.model) {
+        llama_model_free(g_state.model);
+        g_state.model = nullptr;
+    }
+}
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_voxagent_ai_llm_LlamaEngine_nativeInitBackend(JNIEnv*, jobject) {
+    llama_backend_init();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_voxagent_ai_llm_LlamaEngine_nativeLoadModelFd(
+        JNIEnv*, jobject, jint fd, jint nCtx, jint nThreads) {
+    std::lock_guard<std::mutex> lock(g_state.mtx);
+    free_engine_locked();
+
+    char path_buf[64];
+    std::snprintf(path_buf, sizeof(path_buf), "/proc/self/fd/%d", fd);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.use_mmap = true;
+    mparams.use_mlock = false;
+
+    g_state.model = llama_model_load_from_file(path_buf, mparams);
+    if (!g_state.model) {
+        LOGE("Failed to load GGUF model from %s", path_buf);
+        return JNI_FALSE;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(nCtx);
+    cparams.n_batch = 512;
+    cparams.n_threads = nThreads;
+    cparams.n_threads_batch = nThreads;
+
+    g_state.ctx = llama_init_from_model(g_state.model, cparams);
+    if (!g_state.ctx) {
+        LOGE("Failed to create llama_context");
+        llama_model_free(g_state.model);
+        g_state.model = nullptr;
+        return JNI_FALSE;
+    }
+
+    LOGI("Loaded GGUF successfully (n_ctx=%d, threads=%d)", nCtx, nThreads);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_voxagent_ai_llm_LlamaEngine_nativeUnloadModel(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_state.mtx);
+    free_engine_locked();
+    LOGI("Unloaded GGUF model and freed KV cache");
+}
+
+JNIEXPORT void JNICALL
+Java_com_voxagent_ai_llm_LlamaEngine_nativeResetKvCache(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_state.mtx);
+    if (g_state.ctx) {
+        llama_memory_clear(llama_get_memory(g_state.ctx), true);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_voxagent_ai_llm_LlamaEngine_nativeApplyChatTemplate(
+        JNIEnv* env, jobject, jobjectArray roles, jobjectArray contents) {
+    std::lock_guard<std::mutex> lock(g_state.mtx);
+    if (!g_state.model) return env->NewStringUTF("");
+
+    jsize count = env->GetArrayLength(roles);
+    std::vector<std::string> role_strs(count);
+    std::vector<std::string> content_strs(count);
+    std::vector<llama_chat_message> msgs(count);
+
+    for (jsize i = 0; i < count; ++i) {
+        auto jrole = (jstring) env->GetObjectArrayElement(roles, i);
+        auto jcont = (jstring) env->GetObjectArrayElement(contents, i);
+        const char* r = env->GetStringUTFChars(jrole, nullptr);
+        const char* c = env->GetStringUTFChars(jcont, nullptr);
+        role_strs[i] = r;
+        content_strs[i] = c;
+        msgs[i] = {role_strs[i].c_str(), content_strs[i].c_str()};
+        env->ReleaseStringUTFChars(jrole, r);
+        env->ReleaseStringUTFChars(jcont, c);
+    }
+
+    const char* tmpl = llama_model_chat_template(g_state.model, nullptr);
+    int32_t needed = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, nullptr, 0);
+    if (needed <= 0) {
+        std::string fallback;
+        for (const auto& m : msgs) {
+            fallback += "<|im_start|>" + std::string(m.role) + "\n" + m.content + "<|im_end|>\n";
+        }
+        fallback += "<|im_start|>assistant\n";
+        return env->NewStringUTF(fallback.c_str());
+    }
+
+    std::vector<char> buf(needed + 1, 0);
+    llama_chat_apply_template(tmpl, msgs.data(), msgs.size(), true, buf.data(), buf.size());
+    return env->NewStringUTF(buf.data());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_voxagent_ai_llm_LlamaEngine_nativeGenerate(
+        JNIEnv* env, jobject, jstring jPrompt, jstring jGrammar,
+        jfloat temp, jfloat topP, jint maxTokens) {
+    std::lock_guard<std::mutex> lock(g_state.mtx);
+    if (!g_state.model || !g_state.ctx) {
+        return env->NewStringUTF("{\"action\":\"NONE\",\"spoken_reply\":\"No model loaded.\"}");
+    }
+
+    const char* prompt_c = env->GetStringUTFChars(jPrompt, nullptr);
+    const char* grammar_c = jGrammar ? env->GetStringUTFChars(jGrammar, nullptr) : nullptr;
+    std::string prompt(prompt_c);
+    std::string grammar(grammar_c ? grammar_c : "");
+    env->ReleaseStringUTFChars(jPrompt, prompt_c);
+    if (grammar_c) env->ReleaseStringUTFChars(jGrammar, grammar_c);
+
+    const llama_vocab* vocab = llama_model_get_vocab(g_state.model);
+    int n_prompt_tokens = -llama_tokenize(vocab, prompt.c_str(), prompt.size(), nullptr, 0, true, true);
+    if (n_prompt_tokens <= 0) return env->NewStringUTF("");
+
+    std::vector<llama_token> tokens(n_prompt_tokens);
+    llama_tokenize(vocab, prompt.c_str(), prompt.size(), tokens.data(), tokens.size(), true, true);
+
+    llama_memory_clear(llama_get_memory(g_state.ctx), true);
+    uint32_t n_ctx = llama_n_ctx(g_state.ctx);
+    if ((uint32_t)tokens.size() >= n_ctx - 16) {
+        tokens.erase(tokens.begin(), tokens.begin() + (tokens.size() - (n_ctx - 64)));
+    }
+
+    llama_batch batch = llama_batch_get_one(tokens.data(), tokens.size());
+    if (llama_decode(g_state.ctx, batch) != 0) {
+        LOGE("llama_decode failed on prompt");
+        return env->NewStringUTF("");
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    if (!grammar.empty()) {
+        llama_sampler* g_smpl = llama_sampler_init_grammar(vocab, grammar.c_str(), "root");
+        if (g_smpl) llama_sampler_chain_add(smpl, g_smpl);
+    }
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(topP, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    std::string output;
+    llama_token new_token;
+    int generated = 0;
+
+    while (generated < maxTokens && (tokens.size() + generated) < n_ctx) {
+        new_token = llama_sampler_sample(smpl, g_state.ctx, -1);
+        if (llama_vocab_is_eog(vocab, new_token)) break;
+
+        char piece[256];
+        int n = llama_token_to_piece(vocab, new_token, piece, sizeof(piece), 0, true);
+        if (n > 0) output.append(piece, n);
+
+        llama_batch next_batch = llama_batch_get_one(&new_token, 1);
+        if (llama_decode(g_state.ctx, next_batch) != 0) break;
+        generated++;
+    }
+
+    llama_sampler_free(smpl);
+    return env->NewStringUTF(output.c_str());
+}
+
+} // extern "C"
