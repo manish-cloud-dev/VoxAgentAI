@@ -8,6 +8,7 @@ import com.voxagent.ai.llm.LlamaEngine
 import com.voxagent.ai.llm.ModelManager
 import kotlinx.serialization.json.*
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -137,43 +138,64 @@ class AgentExecutor(
 
         return when (action) {
             "CREATE_NOTE" -> {
-                val title = params.strParam("title", "name", "heading") ?: "Quick Note"
+                val title = params.strParam("title", "name", "heading") ?: "Note"
                 val content = params.strParam("content", "text", "body", "note") ?: ""
                 val category = params.strParam("category") ?: NoteCategory.GENERAL.name
-                val isChecklist = params.boolParam("is_checklist", "checklist") ||
+                val rawItems = params.strListParam("items", "list")
+                val isChecklist = rawItems.isNotEmpty() ||
+                        params.boolParam("is_checklist", "checklist") ||
                         category.equals("GROCERY", true) ||
-                        title.contains("list", ignoreCase = true)
+                        title.contains("list", ignoreCase = true) ||
+                        title.contains("grocery", ignoreCase = true)
 
-                val id = noteDao.upsertNote(
-                    NoteEntity(
-                        title = title,
-                        content = content,
-                        category = if (isChecklist) NoteCategory.GROCERY.name else category,
-                        isChecklist = isChecklist
+                if (isChecklist) {
+                    val itemsToAdd = if (rawItems.isNotEmpty()) rawItems else splitSpokenItems(content)
+                    val targetList = noteDao.getActiveNotesOnce().firstOrNull { it.isChecklist }
+                    val noteId = targetList?.id ?: noteDao.upsertNote(
+                        NoteEntity(
+                            title = if (title.equals("Note", true) || title.equals("Quick Note", true)) "Grocery List" else title,
+                            content = "",
+                            category = NoteCategory.GROCERY.name,
+                            isChecklist = true
+                        )
                     )
-                )
-                if (isChecklist && content.isNotBlank()) {
-                    content.split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() }.forEachIndexed { idx, item ->
-                        noteDao.upsertChecklistItem(ChecklistItemEntity(noteId = id, text = item, position = idx))
+                    var pos = noteDao.getChecklistItemsOnce(noteId).size
+                    itemsToAdd.forEach { item ->
+                        noteDao.upsertChecklistItem(ChecklistItemEntity(noteId = noteId, text = item, position = pos++))
                     }
+                    onTabHint?.invoke("LISTS")
+                    ToolOutcome("Added ${itemsToAdd.size} item(s) to list")
+                } else {
+                    val id = noteDao.upsertNote(
+                        NoteEntity(
+                            title = title,
+                            content = content,
+                            category = category,
+                            isChecklist = false
+                        )
+                    )
+                    onTabHint?.invoke("NOTES")
+                    ToolOutcome("Created note #$id")
                 }
-                onTabHint?.invoke(if (isChecklist) "LISTS" else "NOTES")
-                ToolOutcome("Created ${if (isChecklist) "list" else "note"} #$id")
             }
 
             "ADD_ITEM" -> {
-                val itemText = params.strParam("text", "item", "title", "content", "name")
-                    ?: return ToolOutcome("Missing item text")
+                val listName = params.strParam("list_name", "title", "category") ?: "Grocery List"
+                val rawItems = params.strListParam("items", "list")
+                val singleText = params.strParam("text", "item", "content", "name") ?: ""
+                val itemsToAdd = if (rawItems.isNotEmpty()) rawItems else splitSpokenItems(singleText)
+                if (itemsToAdd.isEmpty()) return ToolOutcome("Missing item text")
+
                 val targetList = noteDao.getActiveNotesOnce().firstOrNull { it.isChecklist }
                 val noteId = targetList?.id ?: noteDao.upsertNote(
-                    NoteEntity(title = "Grocery List", content = "", category = NoteCategory.GROCERY.name, isChecklist = true)
+                    NoteEntity(title = listName, content = "", category = NoteCategory.GROCERY.name, isChecklist = true)
                 )
-                val existing = noteDao.getChecklistItemsOnce(noteId)
-                noteDao.upsertChecklistItem(
-                    ChecklistItemEntity(noteId = noteId, text = itemText, position = existing.size)
-                )
+                var pos = noteDao.getChecklistItemsOnce(noteId).size
+                itemsToAdd.forEach { item ->
+                    noteDao.upsertChecklistItem(ChecklistItemEntity(noteId = noteId, text = item, position = pos++))
+                }
                 onTabHint?.invoke("LISTS")
-                ToolOutcome("Added $itemText")
+                ToolOutcome("Added ${itemsToAdd.joinToString(", ")}")
             }
 
             "APPEND_TEXT" -> {
@@ -220,7 +242,8 @@ class AgentExecutor(
                         overrideReply = "Are you sure you want to delete all ${snapshot.visibleItems.size} items? Say yes to confirm."
                     )
                 }
-                val idx = params.intParam("index", "number", "id") ?: 1
+                val idx = params.intParam("index", "number", "id")
+                    ?: return ToolOutcome("Please specify which item number to delete.")
                 val ref = snapshot.visibleItems.find { it.displayIndex == idx }
                     ?: return ToolOutcome("Item #$idx not found")
                 val now = System.currentTimeMillis()
@@ -234,7 +257,6 @@ class AgentExecutor(
                 }
                 ToolOutcome("Deleted #$idx. Say undo within 10 seconds to restore.")
             }
-
             "CHECK_ITEM" -> {
                 val idx = params.intParam("index", "number", "id") ?: 1
                 val checked = if (params.containsKey("checked")) params.boolParam("checked") else true
@@ -258,12 +280,19 @@ class AgentExecutor(
 
             "SET_ALARM" -> {
                 val title = params.strParam("title", "text", "name", "reminder") ?: "Reminder"
-                val delayMinutes = params.longParam("delay_minutes", "minutes", "delay") ?: 5L
-                val triggerAt = System.currentTimeMillis() + (delayMinutes.coerceAtLeast(1L) * 60_000L)
+                val delayMinutes = params.longParam("delay_minutes", "minutes", "delay", "duration")
+                val time24h = params.strParam("time_24h", "time", "at")
+
+                val triggerAt = resolveAlarmTimestamp(delayMinutes, time24h)
                 val id = reminderDao.upsertReminder(ReminderEntity(title = title, triggerAtMillis = triggerAt))
                 ReminderScheduler.scheduleExact(context, id, title, triggerAt)
                 onTabHint?.invoke("ALARMS")
-                ToolOutcome("Alarm scheduled in $delayMinutes minutes")
+                val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(triggerAt))
+                ToolOutcome(
+                    observation = "Alarm set for $formatted",
+                    terminal = true,
+                    overrideReply = "Reminder '$title' set for $formatted."
+                )
             }
 
             "SWITCH_MODEL" -> {
@@ -362,6 +391,16 @@ class AgentExecutor(
         return null
     }
 
+    private fun JsonObject.strListParam(vararg keys: String): List<String> {
+        for (k in keys) {
+            val arr = this[k] as? JsonArray ?: continue
+            val list = arr.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+                .filter { it.isNotEmpty() && it != "null" }
+            if (list.isNotEmpty()) return list
+        }
+        return emptyList()
+    }
+
     private fun JsonObject.boolParam(vararg keys: String): Boolean {
         for (k in keys) {
             val p = this[k]?.jsonPrimitive ?: continue
@@ -388,5 +427,40 @@ class AgentExecutor(
             p.contentOrNull?.toLongOrNull()?.let { return it }
         }
         return null
+    }
+
+    private fun splitSpokenItems(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(Regex("[,\\n]+|\\band\\b", RegexOption.IGNORE_CASE))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    private fun resolveAlarmTimestamp(delayMinutes: Long?, time24h: String?): Long {
+        val now = System.currentTimeMillis()
+        if (delayMinutes != null && delayMinutes > 0L) {
+            return now + delayMinutes * 60_000L
+        }
+        if (!time24h.isNullOrBlank()) {
+            val match = Regex("(\\d{1,2}):(\\d{2})").find(time24h)
+            if (match != null) {
+                var hour = match.groupValues[1].toIntOrNull() ?: 0
+                val min = match.groupValues[2].toIntOrNull() ?: 0
+                if (time24h.contains("pm", ignoreCase = true) && hour < 12) hour += 12
+                if (time24h.contains("am", ignoreCase = true) && hour == 12) hour = 0
+
+                val cal = Calendar.getInstance().apply {
+                    set(Calendar.HOUR_OF_DAY, hour)
+                    set(Calendar.MINUTE, min)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                    if (timeInMillis <= now) {
+                        add(Calendar.DAY_OF_YEAR, 1)
+                    }
+                }
+                return cal.timeInMillis
+            }
+        }
+        return now + 5 * 60_000L
     }
 }
