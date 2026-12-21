@@ -11,9 +11,12 @@ if(NOT EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "llama.cpp not found at ${LLAMA_CPP_DIR}. Run: git clone https://github.com app/src/main/cpp/llama.cpp")
 endif()
 
-# Enable ARMv8.2+ dotprod & fp16 acceleration on modern Android SoCs
+
+# Enforce baseline arm64-v8a with mandatory NEON SIMD
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 if(${ANDROID_ABI} STREQUAL "arm64-v8a")
-    add_compile_options(-march=armv8.2-a+fp16+dotprod)
+    set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "" FORCE)
 endif()
 
 add_subdirectory(${LLAMA_CPP_DIR} build-llama)
