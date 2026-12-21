@@ -46,53 +46,60 @@ class SpeechManager(private val context: Context) {
     ).build()
 
     init {
-        tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.getDefault()
-                ttsReady = true
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        _voiceState.value = VoiceState.SPEAKING
-                    }
+        runCatching {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    runCatching {
+                        tts?.language = Locale.getDefault()
+                        ttsReady = true
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                _voiceState.value = VoiceState.SPEAKING
+                            }
 
-                    override fun onDone(utteranceId: String?) {
-                        abandonFocus()
-                        if (_voiceState.value == VoiceState.SPEAKING) {
-                            _voiceState.value = VoiceState.IDLE
-                        }
-                    }
+                            override fun onDone(utteranceId: String?) {
+                                abandonFocus()
+                                if (_voiceState.value == VoiceState.SPEAKING) {
+                                    _voiceState.value = VoiceState.IDLE
+                                }
+                            }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        abandonFocus()
-                        _voiceState.value = VoiceState.IDLE
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                abandonFocus()
+                                _voiceState.value = VoiceState.IDLE
+                            }
+                        })
                     }
-                })
+                }
             }
         }
     }
 
     fun startListening(onResult: (String) -> Unit) {
-        // Barge-in: immediately interrupt TTS if speaking
         stopSpeaking()
         onFinalTranscript = onResult
         _partialTranscript.value = ""
 
-        if (speechRecognizer == null) {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-                setRecognitionListener(recognitionListener)
+        runCatching {
+            if (speechRecognizer == null) {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                    setRecognitionListener(recognitionListener)
+                }
             }
-        }
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
 
-        _voiceState.value = VoiceState.LISTENING
-        speechRecognizer?.startListening(intent)
+            _voiceState.value = VoiceState.LISTENING
+            speechRecognizer?.startListening(intent)
+        }.onFailure {
+            _voiceState.value = VoiceState.IDLE
+        }
     }
 
     fun stopListening() {
@@ -107,23 +114,26 @@ class SpeechManager(private val context: Context) {
     }
 
     fun speak(text: String) {
-        if (text.isBlank()) {
+        if (text.isBlank() || !ttsReady) {
             _voiceState.value = VoiceState.IDLE
             return
         }
-        if (!ttsReady) {
+        runCatching {
+            audioManager.requestAudioFocus(focusRequest)
+            _voiceState.value = VoiceState.SPEAKING
+            val id = UUID.randomUUID().toString()
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        }.onFailure {
+            abandonFocus()
             _voiceState.value = VoiceState.IDLE
-            return
         }
-        audioManager.requestAudioFocus(focusRequest)
-        _voiceState.value = VoiceState.SPEAKING
-        val id = UUID.randomUUID().toString()
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
     fun stopSpeaking() {
-        if (tts?.isSpeaking == true) {
-            tts?.stop()
+        runCatching {
+            if (tts?.isSpeaking == true) {
+                tts?.stop()
+            }
         }
         abandonFocus()
         if (_voiceState.value == VoiceState.SPEAKING) {
@@ -181,7 +191,7 @@ class SpeechManager(private val context: Context) {
         stopSpeaking()
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
-        tts?.shutdown()
+        runCatching { tts?.shutdown() }
         tts = null
     }
 }
