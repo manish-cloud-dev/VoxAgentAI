@@ -25,14 +25,17 @@ android {
             cmake {
                 cppFlags += listOf("-std=c++17", "-O3", "-fexceptions", "-frtti")
                 arguments += listOf(
-                    "-DANDROID_STL=c++_shared",
-                    "-DGGML_OPENMP=OFF",
-                    "-DLLAMA_CURL=OFF",
-                    "-DLLAMA_BUILD_COMMON=OFF",
-                    "-DLLAMA_BUILD_TESTS=OFF",
-                    "-DLLAMA_BUILD_EXAMPLES=OFF",
-                    "-DLLAMA_BUILD_SERVER=OFF"
-                )
+                   "-DANDROID_STL=c++_shared",
+                   "-DGGML_BACKEND_DL=OFF",
+                   "-DGGML_NATIVE=OFF",
+                   "-DGGML_OPENMP=OFF",
+                   "-DLLAMA_CURL=OFF",
+                   "-DLLAMA_BUILD_COMMON=OFF",
+                   "-DLLAMA_BUILD_TESTS=OFF",
+                   "-DLLAMA_BUILD_EXAMPLES=OFF",
+                   "-DLLAMA_BUILD_SERVER=OFF"
+)
+
             }
         }
     }

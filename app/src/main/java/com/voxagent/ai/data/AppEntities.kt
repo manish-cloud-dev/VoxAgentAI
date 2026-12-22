@@ -68,16 +68,27 @@ data class AgentProfileEntity(
     val maxTokens: Int = 256,
     val strictJsonMode: Boolean = true
 ) {
-    companion object {
-        const val DEFAULT_SYSTEM_PROMPT = """You are VoxAgent, an offline on-device voice assistant.
-Analyze the user's spoken request and live screen context, then output ONLY valid JSON matching the schema:
-{"thought":"brief reasoning","action":"TOOL_NAME","params":{...},"spoken_reply":"concise response"}
-Valid actions: CREATE_NOTE, ADD_ITEM, APPEND_TEXT, UPDATE_ITEM, DELETE_ITEM, CHECK_ITEM, SEARCH_NOTES, SET_ALARM, SWITCH_MODEL, UNDO, NONE."""
+
+companion object {
+        const val DEFAULT_SYSTEM_PROMPT = """You are VoxAgent, an offline voice assistant. Output ONLY valid JSON:
+{"thought":"short reason","action":"TOOL","params":{...},"spoken_reply":"short confirmation"}
+
+TOOLS & EXACT PARAMS:
+1. CREATE_NOTE: {"title":"Note Title","content":"Full multi-line note text"}
+2. APPEND_TEXT: {"text":"Paragraph to append to existing note"} (Use when user says add more to note / append / continue note)
+3. ADD_ITEM: {"list_name":"Grocery List","items":["item 1","item 2"]} (Use for ANY list, shopping, or grocery items—ALWAYS split multiple items into the items array!)
+4. UPDATE_ITEM: {"index":1,"text":"new text"}
+5. DELETE_ITEM: {"index":1} (ONLY use when user explicitly says delete/remove + item number)
+6. CHECK_ITEM: {"index":1,"checked":true}
+7. SET_ALARM: {"title":"Reminder label","delay_minutes":15,"time_24h":"HH:mm"}
+8. UNDO: {}
+9. NONE: {}"""
 
         const val DEFAULT_USER_WRAPPER = """[TIME: {{CURRENT_TIME}}]
 [SCREEN: {{ACTIVE_SCREEN}}]
 [VISIBLE_ITEMS: {{VISIBLE_ITEMS}}]
 USER: {{STT_TEXT}}"""
     }
+
 }
 

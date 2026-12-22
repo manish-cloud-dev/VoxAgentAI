@@ -38,5 +38,23 @@ abstract class VoxDatabase : RoomDatabase() {
 
 class VoxAgentApp : Application() {
     val database: VoxDatabase by lazy { VoxDatabase.getInstance(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val sw = java.io.StringWriter()
+            throwable.printStackTrace(java.io.PrintWriter(sw))
+            val intent = android.content.Intent(this, com.voxagent.ai.CrashActivity::class.java).apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                putExtra("stacktrace", sw.toString())
+            }
+            startActivity(intent)
+            android.os.Process.killProcess(android.os.Process.myPid())
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+    }
 }
+
+
 

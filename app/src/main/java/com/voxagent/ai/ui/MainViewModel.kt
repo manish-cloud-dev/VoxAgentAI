@@ -31,7 +31,7 @@ data class NoteWithItems(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = VoxDatabase.getInstance(application)
-    private val llamaEngine = LlamaEngine(application)
+    private val llamaEngine = LlamaEngine()
     val modelManager = ModelManager(application, llamaEngine, db.agentProfileDao())
     val speechManager = SpeechManager(application)
     private val agentExecutor = AgentExecutor(application, db, llamaEngine, modelManager)
@@ -103,11 +103,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speechManager.startListening { finalStt ->
             viewModelScope.launch {
                 val snapshot = buildLiveScreenSnapshot()
+                
                 val reply = agentExecutor.handleVoiceUtterance(
                     sttText = finalStt,
                     screenSnapshot = snapshot,
-                    onStopRequested = { speechManager.stopSpeaking() }
+                    onStopRequested = { speechManager.stopSpeaking() },
+                    onTabHint = { tabName ->
+                    runCatching { selectTab(ActiveTab.valueOf(tabName)) }
+                    }
                 )
+
                 if (reply.isNotBlank()) {
                     _lastAgentReply.value = reply
                     speechManager.speak(reply)

@@ -64,7 +64,7 @@ fun VoiceHomeScreen(
                     val modelLabel = when (val s = modelState) {
                         is ModelLoadState.Ready -> "GGUF: ${s.profile.displayName}"
                         is ModelLoadState.Loading -> "Loading ${s.modelName}..."
-                        is ModelLoadState.Error -> "Model Error"
+                        is ModelLoadState.Error -> "Model Error ${s.message}"
                         ModelLoadState.Unloaded -> "No Model Loaded"
                     }
                     Text(
