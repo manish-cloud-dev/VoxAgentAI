@@ -21,7 +21,8 @@ jobs:
         run: |
           if [ ! -f "app/src/main/cpp/llama.cpp/CMakeLists.txt" ]; then
             rm -rf app/src/main/cpp/llama.cpp
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+            # git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+            git clone -b superintelligence https://github.com/CyberTofue/llama.cpp.git app/src/main/cpp/llama.cpp
           fi
 
       - name: Set up JDK 17
